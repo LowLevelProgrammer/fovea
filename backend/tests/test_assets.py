@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from app.models.job import Job
 from app.models.video import Video
 from app.models.video_asset import VideoAsset
 from app.models.video_probe import VideoProbe
@@ -436,26 +437,79 @@ async def test_source_signature_scan_invalidates_all_asset_types_only_after_chan
         enabled=True,
     )
     assets = [
-        VideoAsset(video_id=video_id, asset_type=THUMBNAIL, relative_path=AssetService.thumbnail_path(video_id), status="ready"),
-        VideoAsset(video_id=video_id, asset_type=SEEKBAR_PREVIEW, relative_path=AssetService.seekbar_vtt_path(video_id), status="ready"),
-        VideoAsset(video_id=video_id, asset_type=HOVER_PREVIEW, relative_path=AssetService.hover_preview_sprite_path(video_id), status="ready"),
+        VideoAsset(
+            video_id=video_id,
+            asset_type=THUMBNAIL,
+            relative_path=AssetService.thumbnail_path(video_id),
+            status="ready",
+            source_file_size=video.file_size,
+            source_file_mtime=video.file_mtime,
+        ),
+        VideoAsset(
+            video_id=video_id,
+            asset_type=SEEKBAR_PREVIEW,
+            relative_path=AssetService.seekbar_vtt_path(video_id),
+            status="ready",
+            source_file_size=video.file_size,
+            source_file_mtime=video.file_mtime,
+        ),
+        VideoAsset(
+            video_id=video_id,
+            asset_type=HOVER_PREVIEW,
+            relative_path=AssetService.hover_preview_sprite_path(video_id),
+            status="ready",
+            source_file_size=video.file_size,
+            source_file_mtime=video.file_mtime,
+        ),
     ]
     db_session.add_all([video, watch_path, *assets])
     await db_session.commit()
 
     await ScanService.scan(watch_path.id)
+    await ScanService.scan(watch_path.id)
     for asset in assets:
         await db_session.refresh(asset)
         assert asset.status == "ready"
+    jobs_before_change = await db_session.scalar(
+        select(func.count(Job.id)).where(Job.video_id == video_id, Job.job_type == "probe")
+    )
+    assert jobs_before_change == 0
+
+    source.unlink()
+    await ScanService.scan(watch_path.id)
+    await db_session.refresh(video)
+    assert video.status == "unavailable"
+    for asset in assets:
+        await db_session.refresh(asset)
+        assert asset.status == "ready"
+
+    source.write_bytes(b"original source")
+    os.utime(source, (original_stat.st_mtime, original_stat.st_mtime))
+    await ScanService.scan(watch_path.id)
+    await ScanService.scan(watch_path.id)
+    await db_session.refresh(video)
+    assert video.status == "discovered"
+    for asset in assets:
+        await db_session.refresh(asset)
+        assert asset.status == "ready"
+    jobs_after_reappearance = await db_session.scalar(
+        select(func.count(Job.id)).where(Job.video_id == video_id, Job.job_type == "probe")
+    )
+    assert jobs_after_reappearance == 1
 
     source.write_bytes(b"changed source size")
     changed_mtime = original_stat.st_mtime + 2
     os.utime(source, (changed_mtime, changed_mtime))
     await ScanService.scan(watch_path.id)
+    await ScanService.scan(watch_path.id)
 
     for asset in assets:
         await db_session.refresh(asset)
         assert asset.status == "stale"
+    jobs_after_change = await db_session.scalar(
+        select(func.count(Job.id)).where(Job.video_id == video_id, Job.job_type == "probe")
+    )
+    assert jobs_after_change == 1
 
 
 @pytest.mark.anyio
